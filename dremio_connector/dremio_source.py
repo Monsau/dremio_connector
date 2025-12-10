@@ -261,17 +261,44 @@ class DremioConnector(DatabaseServiceSource):
                 logger.warning(f"⚠️  No children found for source {current_source}")
                 return
             
-            # List all folders/schemas in this source
-            children = source_details.get('children', [])
-            logger.info(f"� Found {len(children)} items in source {current_source}")
+            # Discover all resources under this source
+            all_resources = self.dremio_client.discover_all_resources()
             
-            for child in children:
-                child_path = child.get('path', [])
-                if len(child_path) >= 2:
-                    schema_name = child_path[1]  # Second element is the schema
-                    child_type = child.get('type', 'UNKNOWN')
-                    logger.info(f"🗂️  Schema: {schema_name} (type: {child_type})")
-                    yield schema_name
+            # Collect unique schema paths (all folder paths under the current source)
+            schema_paths = set()
+            
+            for resource in all_resources:
+                path = resource.get('path', [])
+                res_type = resource.get('type', '')
+                
+                # Only process items under current source
+                if not path or path[0] != current_source:
+                    continue
+                
+                # For folders at any depth, create schema with full path
+                if res_type in ['folder', 'home']:
+                    if len(path) >= 2:
+                        # Schema name is the full folder path: "level2.level3.level4"
+                        schema_name = ".".join(path[1:])
+                        schema_paths.add(schema_name)
+                        logger.info(f"🗂️  Found folder schema: {schema_name} (depth: {len(path)})")
+                
+                # For datasets, create schema from parent folder path
+                elif res_type == 'dataset':
+                    if len(path) == 2:
+                        # Dataset directly under source - use "default" schema
+                        schema_paths.add("default")
+                    elif len(path) > 2:
+                        # Schema is parent folder path
+                        schema_name = ".".join(path[1:-1])
+                        schema_paths.add(schema_name)
+                        logger.debug(f"   Dataset {path[-1]} -> schema: {schema_name}")
+            
+            logger.info(f"📊 Total unique schemas found: {len(schema_paths)}")
+            
+            # Yield all unique schema paths
+            for schema_path in sorted(schema_paths):
+                yield schema_path
                     
         except Exception as e:
             logger.error(f"❌ Error getting schema names: {e}")
@@ -306,7 +333,7 @@ class DremioConnector(DatabaseServiceSource):
             traceback.print_exc()
 
     def get_tables_name_and_type(self) -> Optional[Iterable[Tuple[str, TableType]]]:
-        """Return list of tables from Dremio schema"""
+        """Return list of tables from Dremio schema (handles multi-level hierarchy)"""
         if not self.dremio_client:
             logger.error("❌ Dremio client not initialized")
             return
@@ -316,35 +343,57 @@ class DremioConnector(DatabaseServiceSource):
             current_schema = self.context.get().database_schema
             logger.info(f"🔍 Getting tables for {current_source}.{current_schema}")
             
-            # Get schema details - use path separated by /
-            schema_path_str = f"{current_source}/{current_schema}"
-            schema_details = self.dremio_client.get_catalog_item(schema_path_str)
+            # Discover all resources
+            all_resources = self.dremio_client.discover_all_resources()
             
-            if not schema_details or 'children' not in schema_details:
-                logger.warning(f"⚠️  No tables found in {current_source}.{current_schema}")
-                return
+            table_count = 0
             
-            # List all tables in this schema
-            children = schema_details.get('children', [])
-            logger.info(f"� Found {len(children)} items in schema {current_schema}")
-            
-            for child in children:
-                child_path = child.get('path', [])
-                child_type = child.get('type', 'UNKNOWN')
+            for resource in all_resources:
+                path = resource.get('path', [])
+                res_type = resource.get('type', '')
                 
-                if len(child_path) >= 3:
-                    table_name = child_path[2]  # Third element is the table
-                    
-                    # Map Dremio types to OpenMetadata TableType
-                    if child_type in ['PHYSICAL_DATASET', 'TABLE']:
+                # Only process datasets (tables)
+                if res_type != 'dataset':
+                    continue
+                
+                # Only process items under current source
+                if not path or path[0] != current_source:
+                    continue
+                
+                # Determine the schema for this table
+                if current_schema == "default" and len(path) == 2:
+                    # Table directly under source, belongs to "default" schema
+                    table_schema = "default"
+                elif len(path) > 2:
+                    # Table in a folder hierarchy
+                    table_schema = ".".join(path[1:-1])
+                else:
+                    continue
+                
+                # Check if this table belongs to current schema
+                if table_schema != current_schema:
+                    continue
+                
+                # This table belongs to current schema
+                table_name = path[-1]
+                table_count += 1
+                
+                # Map Dremio types to OpenMetadata TableType
+                container_type = resource.get('containerType', '')
+                if res_type == 'dataset':
+                    if 'PHYSICAL' in str(container_type).upper():
                         om_type = TableType.Regular
-                    elif child_type == 'VIRTUAL_DATASET':
+                    elif 'VIRTUAL' in str(container_type).upper() or 'VIEW' in str(container_type).upper():
                         om_type = TableType.View
                     else:
                         om_type = TableType.Regular
-                    
-                    logger.info(f"📋 Table: {table_name} (Dremio type: {child_type} -> OM type: {om_type})")
-                    yield (table_name, om_type)
+                else:
+                    om_type = TableType.Regular
+                
+                logger.info(f"📋 Table: {table_name} (schema: {current_schema}, type: {om_type})")
+                yield (table_name, om_type)
+            
+            logger.info(f"📊 Total tables in {current_schema}: {table_count}")
                     
         except Exception as e:
             logger.error(f"❌ Error getting table names: {e}")
@@ -369,8 +418,19 @@ class DremioConnector(DatabaseServiceSource):
             
             logger.info(f"📋 Creating table: {table_name} in {current_source}.{current_schema}")
             
-            # Get table details from Dremio - use path separated by /
-            table_path_str = f"{current_source}/{current_schema}/{table_name}"
+            # Build full path to table considering multi-level hierarchy
+            # Schema is like "Parcours.indus" so we need to split and build path
+            if current_schema == "default":
+                # Table directly under source
+                table_path_list = [current_source, table_name]
+            else:
+                # Schema contains the full folder path with dots
+                schema_parts = current_schema.split(".")
+                table_path_list = [current_source] + schema_parts + [table_name]
+            
+            table_path_str = "/".join(table_path_list)
+            logger.debug(f"  Full Dremio path: {table_path_str}")
+            
             table_details = self.dremio_client.get_catalog_item(table_path_str)
             
             columns = []
